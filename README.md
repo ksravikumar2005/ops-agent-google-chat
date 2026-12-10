@@ -63,9 +63,9 @@ flowchart LR
 ## Step 3: Run the Guided Setup in AWS CloudShell
 
 1. Open **[AWS CloudShell](https://console.aws.amazon.com/cloudshell/)** in the same AWS region as your Agent Space.
-2. Upload or clone this repository into CloudShell and run:
+2. Paste this 1-line command and press **Enter**:
    ```bash
-   cd ops-agent-google-chat && bash cloudshell-setup.sh
+   git clone https://github.com/ksravikumar2005/ops-agent-google-chat.git && cd ops-agent-google-chat && bash cloudshell-setup.sh
    ```
 3. Answer the prompts using your 3 notepad items:
    - **AWS Region**: Press Enter to accept your current region.

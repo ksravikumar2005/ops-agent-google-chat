@@ -34,8 +34,10 @@ This guide walks you through connecting **Google Chat** and **AWS Ops Agent** in
 ## Step 3: Run the Guided Setup in AWS CloudShell
 
 1. Open **[AWS CloudShell](https://console.aws.amazon.com/cloudshell/)** in the same AWS region as your Agent Space.
-2. Navigate to this project folder and run:
+2. Paste this command and press **Enter**:
    ```bash
+   git clone https://github.com/ksravikumar2005/ops-agent-google-chat.git
+   cd ops-agent-google-chat
    bash cloudshell-setup.sh
    ```
 3. Enter your AWS Region, Agent Space, Ops Agent Webhook details, Google Chat Webhook URL, and optional CloudWatch alert email.
