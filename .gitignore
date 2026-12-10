@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Node / CDK
+node_modules/
+cdk/cdk.out/
+cdk/**/*.js
+cdk/**/*.d.ts
+
+# Local environment and packaging
+.env
+*.zip
+.DS_Store
+Thumbs.db

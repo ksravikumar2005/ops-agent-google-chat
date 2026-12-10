@@ -1,0 +1,407 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  AWS Ops Agent to Google Chat EventBridge Integration Stack.
+  Captures aws.aidevops investigation lifecycle events and posts threaded Google Chat Cards v2 updates.
+  Inbound Google Chat commands use a Google Apps Script Chat App calling AWS Ops Agent's built-in webhook directly (zero public AWS Lambda URLs).
+  Hardened for AWS Well-Architected best practices: SQS DLQ, EventBridge retries, CloudWatch Alarms,
+  X-Ray Active Tracing, Graviton2 (arm64), DynamoDB TTL + Retain policy, and least-privilege read-only IAM.
+
+Parameters:
+  SecretName:
+    Type: String
+    Default: 'ops-agent/google-chat-credentials'
+    Description: Name of the AWS Secrets Manager secret storing Google Chat webhook and Ops Agent webhook settings.
+
+  DynamoDBTableName:
+    Type: String
+    Default: 'ops-agent-google-chat-mappings'
+    Description: DynamoDB table name to store taskId to Google Chat thread.name mappings.
+
+  AgentSpaceId:
+    Type: String
+    Default: 'default'
+    Description: AWS Ops Agent Space ID for context and console links.
+
+  LogLevel:
+    Type: String
+    Default: 'INFO'
+    AllowedValues: ['DEBUG', 'INFO', 'WARNING', 'ERROR']
+    Description: Logging verbosity for the EventHandler Lambda function.
+
+  MappingTtlDays:
+    Type: Number
+    Default: 90
+    MinValue: 1
+    MaxValue: 3650
+    Description: Number of days to retain completed investigation mappings in DynamoDB before automatic TTL expiration.
+
+  AlertEmail:
+    Type: String
+    Default: ''
+    Description: Optional email address to receive CloudWatch Alarm alerts for Lambda errors, throttles, or DLQ messages.
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, '']]
+
+Resources:
+  # ----------------------------------------------------------------------
+  # DynamoDB State Tracking Table (Retained on Delete, PITR, SSE, 90d TTL)
+  # ----------------------------------------------------------------------
+  OpsAgentGChatStateTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Ref DynamoDBTableName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: taskId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: taskId
+          KeyType: HASH
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      Tags:
+        - Key: App
+          Value: OpsAgentGoogleChatIntegration
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ----------------------------------------------------------------------
+  # Amazon SQS Dead-Letter Queue (Captures Failed EventBridge / Lambda Events)
+  # ----------------------------------------------------------------------
+  EventHandlerDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${AWS::StackName}-EventHandler-DLQ'
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+      Tags:
+        - Key: App
+          Value: OpsAgentGoogleChatIntegration
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  EventHandlerDLQPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref EventHandlerDLQ
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowEventBridgeSendMessageToDLQ
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt EventHandlerDLQ.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt OpsAgentEventRule.Arn
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 'sqs:*'
+            Resource: !GetAtt EventHandlerDLQ.Arn
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  # ----------------------------------------------------------------------
+  # IAM Execution Role for Integration Lambda (Least Privilege)
+  # ----------------------------------------------------------------------
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-ExecutionRole'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess
+      Policies:
+        - PolicyName: SecretsManagerAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:DescribeSecret
+                Resource: !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${SecretName}*'
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                Resource: !GetAtt OpsAgentGChatStateTable.Arn
+        - PolicyName: SQSDLQAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                Resource: !GetAtt EventHandlerDLQ.Arn
+        - PolicyName: OpsAgentReadOnlyAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - aidevops:GetBacklogTask
+                  - aidevops:ListRecommendations
+                  - aidevops:ListJournalRecords
+                  - aidevops:GetAgentSpace
+                  - aidevops:ListAgentSpaces
+                  - devops-agent:GetBacklogTask
+                  - devops-agent:ListRecommendations
+                  - devops-agent:ListJournalRecords
+                  - devops-agent:GetAgentSpace
+                  - devops-agent:ListAgentSpaces
+                  - ops-agent:GetBacklogTask
+                  - ops-agent:ListRecommendations
+                  - ops-agent:ListJournalRecords
+                  - ops-agent:GetAgentSpace
+                  - ops-agent:ListAgentSpaces
+                Resource: '*'
+
+  # ----------------------------------------------------------------------
+  # Lambda Function: EventBridge to Google Chat Outbound & Thread Correlator
+  # ----------------------------------------------------------------------
+  OpsAgentGChatFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-EventHandler'
+      Description: Processes AWS Ops Agent lifecycle events and posts threaded Cards v2 updates to Google Chat.
+      Runtime: python3.12
+      Architectures:
+        - arm64
+      Handler: event_handler.lambda_handler
+      MemorySize: 256
+      Timeout: 60
+      TracingConfig:
+        Mode: Active
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        S3Bucket: !Ref AWS::NoValue
+        S3Key: !Ref AWS::NoValue
+        ZipFile: |
+          # Placeholder code - updated during deployment package upload
+          def lambda_handler(event, context):
+              import event_handler
+              return event_handler.lambda_handler(event, context)
+      Environment:
+        Variables:
+          GCHAT_SECRET_NAME: !Ref SecretName
+          DYNAMODB_TABLE_NAME: !Ref DynamoDBTableName
+          LOG_LEVEL: !Ref LogLevel
+          TTL_DAYS: !Ref MappingTtlDays
+      Tags:
+        - Key: App
+          Value: OpsAgentGoogleChatIntegration
+
+  OpsAgentGChatEventInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref OpsAgentGChatFunction
+      Qualifier: '$LATEST'
+      MaximumEventAgeInSeconds: 3600
+      MaximumRetryAttempts: 2
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt EventHandlerDLQ.Arn
+
+  OpsAgentGChatLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${OpsAgentGChatFunction}'
+      RetentionInDays: 30
+
+  # ----------------------------------------------------------------------
+  # Amazon EventBridge Rule: Capture 'aws.aidevops' Investigation Events
+  # ----------------------------------------------------------------------
+  OpsAgentEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${AWS::StackName}-InvestigationRule'
+      Description: Captures AWS Ops Agent investigation lifecycle events and routes to Lambda with retries and DLQ.
+      EventPattern:
+        source:
+          - "aws.aidevops"
+          - "custom.aidevops"
+          - "ops.agent.test"
+        detail-type:
+          - prefix: "Investigation"
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt OpsAgentGChatFunction.Arn
+          Id: TargetGoogleChatLambda
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 3600
+            MaximumRetryAttempts: 5
+          DeadLetterConfig:
+            Arn: !GetAtt EventHandlerDLQ.Arn
+
+  PermissionForEventBridgeToInvokeLambda:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt OpsAgentGChatFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt OpsAgentEventRule.Arn
+
+  # ----------------------------------------------------------------------
+  # Observability: Optional SNS Topic & CloudWatch Alarms
+  # ----------------------------------------------------------------------
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlertEmail
+    Properties:
+      TopicName: !Sub '${AWS::StackName}-Alerts'
+      DisplayName: AWS Ops Agent Google Chat Alerts
+      Tags:
+        - Key: App
+          Value: OpsAgentGoogleChatIntegration
+
+  AlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Condition: HasAlertEmail
+    Properties:
+      Topics:
+        - !Ref AlertTopic
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarmsPublish
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref AlertTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 'sns:*'
+            Resource: !Ref AlertTopic
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  LambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-EventHandler-Errors'
+      AlarmDescription: Alerts when EventHandler Lambda fails to post an AWS Ops Agent event to Google Chat.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref OpsAgentGChatFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlertEmail, [!Ref AlertTopic], !Ref 'AWS::NoValue']
+      OKActions: !If [HasAlertEmail, [!Ref AlertTopic], !Ref 'AWS::NoValue']
+
+  LambdaThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-EventHandler-Throttles'
+      AlarmDescription: Alerts when EventHandler Lambda invocations are throttled.
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref OpsAgentGChatFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlertEmail, [!Ref AlertTopic], !Ref 'AWS::NoValue']
+      OKActions: !If [HasAlertEmail, [!Ref AlertTopic], !Ref 'AWS::NoValue']
+
+  DLQMessagesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-EventHandler-DLQ-Messages'
+      AlarmDescription: Alerts when failed AWS Ops Agent events land in the Dead-Letter Queue.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt EventHandlerDLQ.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlertEmail, [!Ref AlertTopic], !Ref 'AWS::NoValue']
+      OKActions: !If [HasAlertEmail, [!Ref AlertTopic], !Ref 'AWS::NoValue']
+
+Outputs:
+  DynamoDBTableName:
+    Description: DynamoDB table storing taskId to Google Chat thread.name mappings (retained on stack delete).
+    Value: !Ref OpsAgentGChatStateTable
+    Export:
+      Name: !Sub '${AWS::StackName}-DynamoDBTable'
+
+  LambdaFunctionArn:
+    Description: Event handler Lambda function ARN (arm64 Graviton2, X-Ray Active).
+    Value: !GetAtt OpsAgentGChatFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-LambdaArn'
+
+  EventBridgeRuleArn:
+    Description: EventBridge rule ARN filtering aws.aidevops events.
+    Value: !GetAtt OpsAgentEventRule.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-RuleArn'
+
+  DeadLetterQueueUrl:
+    Description: SQS Dead-Letter Queue URL capturing failed EventBridge/Lambda events.
+    Value: !Ref EventHandlerDLQ
+    Export:
+      Name: !Sub '${AWS::StackName}-DLQUrl'
+
+  AlertTopicArn:
+    Condition: HasAlertEmail
+    Description: SNS Topic ARN receiving CloudWatch Alarm notifications.
+    Value: !Ref AlertTopic
+    Export:
+      Name: !Sub '${AWS::StackName}-AlertTopicArn'

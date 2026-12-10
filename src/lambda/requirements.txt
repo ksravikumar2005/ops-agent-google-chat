@@ -1,0 +1,3 @@
+# Zero external pip dependencies required!
+# boto3 is pre-installed in the AWS Lambda Python 3.12 runtime.
+# Google Chat HTTP requests use Python standard library (urllib.request).
